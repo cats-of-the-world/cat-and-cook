@@ -1,0 +1,14 @@
+{
+  "name": "cat-and-cook",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A static vegan recipe box fed by a GitHub Action.",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "add": "node scripts/add-recipe.mjs"
+  }
+}

@@ -1,0 +1,80 @@
+name: Add recipe
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Link to the recipe (YouTube video, recipe site, Instagram or TikTok reel)
+        required: true
+        type: string
+      title:
+        description: Optional title override (use when the source blocks fetching)
+        required: false
+        type: string
+      tags:
+        description: Optional comma-separated tags, e.g. "quick, tofu, dinner"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  add:
+    name: Save link and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Fetch recipe details
+        env:
+          RECIPE_URL: ${{ inputs.url }}
+          RECIPE_TITLE: ${{ inputs.title }}
+          RECIPE_TAGS: ${{ inputs.tags }}
+        run: node scripts/add-recipe.mjs --url "$RECIPE_URL" --title "$RECIPE_TITLE" --tags "$RECIPE_TAGS"
+
+      - name: Build site
+        run: node build.mjs
+
+      - name: Commit recipe
+        env:
+          RECIPE_URL: ${{ inputs.url }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add recipes assets
+          if git diff --cached --quiet; then
+            echo "Nothing new to commit."
+            exit 0
+          fi
+          git commit -m "Add recipe: $RECIPE_URL"
+          git push origin "HEAD:${{ github.ref_name }}"
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload site
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+          retention-days: 1
+
+      - name: Deploy to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4
