@@ -111,6 +111,9 @@ scripts/add-recipe.mjs metadata fetcher / JSON writer
   the script discovers post types via `/wp-json/wp/v2/types`, fetches the item by slug, and reads
   Yoast/OG metadata, `content.rendered`, and Receiteria's ACF recipe fields. ACF field names are
   site-specific and live in `wordpressItemMeta()` in `scripts/add-recipe.mjs`.
+- Cloudflare challenges vary by GitHub runner IP, so those REST requests are tried on both the
+  www and bare host, and if both are blocked they are fetched through the `r.jina.ai` reader as a
+  last resort. Every failed attempt is logged with its status code in the Action log.
 - Recipe pages are plain HTML. Video recipes embed the YouTube player (privacy-enhanced domain);
   everything else links to the original.
 - Ingredients have checkboxes for cooking, and detail pages have print styles.

@@ -115,13 +115,17 @@ function decodeBody(buffer, contentType) {
   }
 }
 
-async function fetchText(url, { accept = 'text/html,application/xhtml+xml', timeout = 15000 } = {}) {
+async function fetchText(
+  url,
+  { accept = 'text/html,application/xhtml+xml', timeout = 15000, headers = {} } = {},
+) {
   const response = await fetch(url, {
     redirect: 'follow',
     headers: {
       'user-agent': UA,
       accept,
       'accept-language': 'en-US,en;q=0.9',
+      ...headers,
     },
     signal: AbortSignal.timeout(timeout),
   });
@@ -514,20 +518,70 @@ function wordpressItemMeta(item, pageUrl) {
   return meta;
 }
 
+function originVariants(url) {
+  const parsed = new URL(url);
+  const bare = parsed.hostname.replace(/^www\./, '');
+  const other = parsed.hostname === bare ? `www.${bare}` : bare;
+  const port = parsed.port ? `:${parsed.port}` : '';
+  return [...new Set([parsed.hostname, other])].map((host) => `${parsed.protocol}//${host}${port}`);
+}
+
+/**
+ * Fetch a wp-json endpoint. Cloudflare challenges vary by GitHub runner IP, so
+ * try both www and bare host directly, then fall back to the r.jina.ai reader
+ * (which fetches server-side) when the direct attempts were blocked.
+ */
+async function fetchWordpressJson(origins, path) {
+  const errors = [];
+  for (const origin of origins) {
+    const url = `${origin}${path}`;
+    let body;
+    try {
+      body = await fetchText(url, { accept: 'application/json', timeout: 12000 });
+    } catch (error) {
+      // 400/401/404 mean this is not a public WordPress REST API; a proxy will not help.
+      const retryable = !/^HTTP (400|401|404)\b/.test(error.message);
+      errors.push({ message: `${origin}: ${error.message}`, retryable });
+      continue;
+    }
+    try {
+      return JSON.parse(body);
+    } catch {
+      errors.push({ message: `${origin}: response was not JSON`, retryable: false });
+    }
+  }
+
+  if (!errors.some((error) => error.retryable)) {
+    throw new Error(errors.map((error) => error.message).join('; ') || 'no origins');
+  }
+
+  try {
+    const body = await fetchText(`https://r.jina.ai/${origins[0]}${path}`, {
+      accept: 'text/plain',
+      timeout: 25000,
+      headers: { 'x-return-format': 'text' },
+    });
+    const data = JSON.parse(body);
+    warn(
+      `WordPress REST API blocked directly (${errors.map((error) => error.message).join('; ')}); read through r.jina.ai.`,
+    );
+    return data;
+  } catch (error) {
+    throw new Error(`${errors.map((entry) => entry.message).join('; ')}; reader: ${error.message}`);
+  }
+}
+
 async function wordpressMeta(url) {
   const parsed = new URL(url);
   const slug = decodeURIComponent(parsed.pathname.split('/').filter(Boolean).pop() || '');
   if (!slug) return {};
+  const origins = originVariants(url);
 
   let types;
   try {
-    types = JSON.parse(
-      await fetchText(`${parsed.origin}/wp-json/wp/v2/types`, {
-        accept: 'application/json',
-        timeout: 12000,
-      }),
-    );
-  } catch {
+    types = await fetchWordpressJson(origins, '/wp-json/wp/v2/types');
+  } catch (error) {
+    warn(`WordPress REST API lookup failed: ${error.message}`);
     return {};
   }
 
@@ -544,13 +598,12 @@ async function wordpressMeta(url) {
   for (const restBase of [...new Set(bases)].slice(0, 3)) {
     let items;
     try {
-      items = JSON.parse(
-        await fetchText(
-          `${parsed.origin}/wp-json/wp/v2/${encodeURIComponent(restBase)}?slug=${encodeURIComponent(slug)}`,
-          { accept: 'application/json', timeout: 12000 },
-        ),
+      items = await fetchWordpressJson(
+        origins,
+        `/wp-json/wp/v2/${encodeURIComponent(restBase)}?slug=${encodeURIComponent(slug)}`,
       );
-    } catch {
+    } catch (error) {
+      warn(`WordPress REST API ${restBase} lookup failed: ${error.message}`);
       continue;
     }
     if (!Array.isArray(items)) continue;
@@ -561,7 +614,10 @@ async function wordpressMeta(url) {
         return false;
       }
     });
-    if (!item) continue;
+    if (!item) {
+      warn(`No WordPress ${restBase} entry matched ${expectedPath}.`);
+      continue;
+    }
     const meta = wordpressItemMeta(item, url);
     if (meta.title) {
       warn(`Direct page blocked; read details through the WordPress REST API (${restBase}).`);
