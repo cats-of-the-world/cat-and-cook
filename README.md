@@ -17,7 +17,10 @@ The workflow:
 
 1. Fetches metadata. YouTube and TikTok use their public oEmbed endpoints, recipe sites are read
    through OpenGraph tags and `schema.org/Recipe` JSON-LD, so ingredients, steps, yield, and time
-   are captured when the site publishes them.
+   are captured when the site publishes them. Pages in any language work; the character set is
+   read from the response headers/meta tag and the language is stored in the recipe JSON. If the
+   HTML is blocked by Cloudflare on a WordPress site, the script falls back to the site's public
+   `wp-json` REST API (including Receiteria's ACF fields for ingredients and steps).
 2. Downloads the thumbnail into `assets/img/` so it does not rot.
 3. Writes or updates `recipes/<date>-<slug>.json`.
 4. Commits and pushes the change.
@@ -71,6 +74,7 @@ One JSON file per recipe, named after its page slug:
   "source": "website",
   "site": "Example Kitchen",
   "author": "",
+  "lang": "en-US",
   "added": "2026-12-12",
   "time": "1 hr",
   "yield": "4 servings",
@@ -99,6 +103,14 @@ scripts/add-recipe.mjs metadata fetcher / JSON writer
 
 ## Notes
 
+- Recipes are stored and shown in their original language. `lang` (for example `pt-BR`) is taken
+  from the JSON-LD `inLanguage`, the page's `<html lang>`, or `og:locale`, and is applied to the
+  recipe content so the browser hyphenates and reads it correctly. Search is accent-insensitive:
+  `fuba` and `acucar` find `fubá` and `açúcar`.
+- WordPress sites behind a Cloudflare challenge (such as Receiteria) are read through `wp-json`:
+  the script discovers post types via `/wp-json/wp/v2/types`, fetches the item by slug, and reads
+  Yoast/OG metadata, `content.rendered`, and Receiteria's ACF recipe fields. ACF field names are
+  site-specific and live in `wordpressItemMeta()` in `scripts/add-recipe.mjs`.
 - Recipe pages are plain HTML. Video recipes embed the YouTube player (privacy-enhanced domain);
   everything else links to the original.
 - Ingredients have checkboxes for cooking, and detail pages have print styles.

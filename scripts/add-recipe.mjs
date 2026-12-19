@@ -98,6 +98,23 @@ function classify() {
 }
 const source = classify();
 
+function decodeBody(buffer, contentType) {
+  let charset = (/charset=["']?([\w-]+)/i.exec(contentType) || [])[1];
+  if (!charset) {
+    if (buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+      charset = 'utf-8';
+    } else {
+      const head = buffer.subarray(0, 2048).toString('latin1');
+      charset = (/<meta[^>]+charset=["']?([\w-]+)/i.exec(head) || [])[1] || 'utf-8';
+    }
+  }
+  try {
+    return new TextDecoder(charset).decode(buffer);
+  } catch {
+    return buffer.toString('utf8');
+  }
+}
+
 async function fetchText(url, { accept = 'text/html,application/xhtml+xml', timeout = 15000 } = {}) {
   const response = await fetch(url, {
     redirect: 'follow',
@@ -109,7 +126,10 @@ async function fetchText(url, { accept = 'text/html,application/xhtml+xml', time
     signal: AbortSignal.timeout(timeout),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return response.text();
+  return decodeBody(
+    Buffer.from(await response.arrayBuffer()),
+    response.headers.get('content-type') || '',
+  );
 }
 
 function decodeEntities(value) {
@@ -307,6 +327,27 @@ function recipeTime(recipe) {
   return humanMinutes(prep + cook) || humanMinutes(prep) || humanMinutes(cook);
 }
 
+function normalizeLang(value) {
+  if (!value) return '';
+  if (typeof value === 'object') value = value.alternateName || value.name || '';
+  const tag = String(value).trim().replace(/_/g, '-').toLowerCase();
+  if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(tag)) return '';
+  return tag.replace(/-([a-z]{2}|\d{3})(?=-|$)/g, (_, part) => `-${part.toUpperCase()}`);
+}
+
+function pageLang(html, meta, recipe) {
+  const candidates = [
+    recipe ? recipe.inLanguage : '',
+    (html.match(/<html\b[^>]*\blang\s*=\s*["']([^"']+)["']/i) || [])[1],
+    meta['og:locale'],
+  ];
+  for (const value of candidates) {
+    const lang = normalizeLang(value);
+    if (lang) return lang;
+  }
+  return '';
+}
+
 function pageMeta(html, pageUrl) {
   const meta = metaTags(html);
   const nodes = jsonLdNodes(html);
@@ -325,6 +366,7 @@ function pageMeta(html, pageUrl) {
     absolutize(meta['og:image'] || meta['og:image:secure_url'] || meta['twitter:image'], pageUrl);
   result.author = nodeValue(recipe?.author, nodes);
   result.site = clean(meta['og:site_name']);
+  result.lang = pageLang(html, meta, recipe);
 
   if (recipe) {
     result.ingredients = asArray(recipe.recipeIngredient).map(clean).filter(Boolean);
@@ -424,13 +466,135 @@ async function instagramMeta(url) {
   }
 }
 
-async function catalogueMeta(url, kind) {
+function linesFrom(value) {
+  return cleanMultiline(value)
+    .split('\n')
+    .map(clean)
+    .filter(Boolean);
+}
+
+function wordpressItemMeta(item, pageUrl) {
+  const yoast =
+    item.yoast_head_json && typeof item.yoast_head_json === 'object' ? item.yoast_head_json : {};
+  const fragments = [
+    typeof item.yoast_head === 'string' ? item.yoast_head : '',
+    yoast.schema ? `<script type="application/ld+json">${JSON.stringify(yoast.schema)}</script>` : '',
+    typeof item.content?.rendered === 'string' ? item.content.rendered : '',
+  ];
+  const meta = pageMeta(fragments.join('\n'), pageUrl);
+
+  if (!meta.title) meta.title = clean(item.title?.rendered);
+  if (!meta.site && yoast.og_site_name) meta.site = clean(yoast.og_site_name);
+  if (!meta.lang && yoast.og_locale) meta.lang = normalizeLang(yoast.og_locale);
+  if (!meta.image && yoast.og_image?.[0]?.url) meta.image = yoast.og_image[0].url;
+  if (!meta.description && yoast.description) {
+    meta.description = clip(cleanMultiline(yoast.description), 1200);
+  }
+
+  // Receiteria keeps its recipe in WordPress ACF fields with Portuguese field names.
+  const acf = item.acf && typeof item.acf === 'object' ? item.acf : {};
+  const ingredients = [];
+  const steps = [];
+  for (let index = 1; index <= 3; index += 1) {
+    const suffix = String(index).padStart(2, '0');
+    const ingredientList = acf[`ingredientes-lista-${suffix}`];
+    if (typeof ingredientList === 'string') ingredients.push(...linesFrom(ingredientList));
+    const stepList = acf[`lista-passoapasso-${suffix}`];
+    if (typeof stepList === 'string') steps.push(...linesFrom(stepList));
+  }
+  if (!meta.ingredients?.length && ingredients.length) meta.ingredients = ingredients;
+  if (!meta.steps?.length && steps.length) meta.steps = steps;
+  if (!meta.yield && typeof acf.rendimento === 'string') meta.yield = clean(acf.rendimento);
+  if (!meta.time) {
+    const minutes = Number(acf.tempo);
+    if (Number.isFinite(minutes) && minutes > 0) meta.time = humanMinutes(Math.round(minutes));
+  }
+  if (!meta.author && typeof acf.nomedafonte === 'string') meta.author = clean(acf.nomedafonte);
+
+  return meta;
+}
+
+async function wordpressMeta(url) {
+  const parsed = new URL(url);
+  const slug = decodeURIComponent(parsed.pathname.split('/').filter(Boolean).pop() || '');
+  if (!slug) return {};
+
+  let types;
   try {
-    return pageMeta(await fetchText(url), url);
-  } catch (error) {
-    warn(`Could not read ${kind} page: ${error.message}`);
+    types = JSON.parse(
+      await fetchText(`${parsed.origin}/wp-json/wp/v2/types`, {
+        accept: 'application/json',
+        timeout: 12000,
+      }),
+    );
+  } catch {
     return {};
   }
+
+  const bases = [];
+  for (const [key, type] of Object.entries(types || {})) {
+    const restBase = type && type.rest_base;
+    if (typeof restBase === 'string' && /receit|recipe/i.test(`${key} ${restBase}`)) {
+      bases.push(restBase);
+    }
+  }
+  if (!bases.length) bases.push('posts');
+
+  const expectedPath = parsed.pathname.replace(/\/+$/, '');
+  for (const restBase of [...new Set(bases)].slice(0, 3)) {
+    let items;
+    try {
+      items = JSON.parse(
+        await fetchText(
+          `${parsed.origin}/wp-json/wp/v2/${encodeURIComponent(restBase)}?slug=${encodeURIComponent(slug)}`,
+          { accept: 'application/json', timeout: 12000 },
+        ),
+      );
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(items)) continue;
+    const item = items.find((entry) => {
+      try {
+        return new URL(entry.link).pathname.replace(/\/+$/, '') === expectedPath;
+      } catch {
+        return false;
+      }
+    });
+    if (!item) continue;
+    const meta = wordpressItemMeta(item, url);
+    if (meta.title) {
+      warn(`Direct page blocked; read details through the WordPress REST API (${restBase}).`);
+      return meta;
+    }
+  }
+  return {};
+}
+
+function mergeMeta(primary, fallback) {
+  const merged = { ...fallback };
+  for (const [key, value] of Object.entries(primary || {})) {
+    if (value === '' || value === null || value === undefined) continue;
+    if (Array.isArray(value) && !value.length) continue;
+    merged[key] = value;
+  }
+  return merged;
+}
+
+async function catalogueMeta(url, kind) {
+  let meta = {};
+  try {
+    meta = pageMeta(await fetchText(url), url);
+  } catch (error) {
+    warn(`Could not read ${kind} page: ${error.message}`);
+  }
+
+  // Cloudflare in front of WordPress blocks the HTML but often leaves wp-json open.
+  if (!meta.title || !(meta.ingredients?.length || meta.steps?.length)) {
+    const fallback = await wordpressMeta(url);
+    if (Object.keys(fallback).length) meta = mergeMeta(meta, fallback);
+  }
+  return meta;
 }
 
 function fallbackTitle() {
@@ -580,6 +744,7 @@ const recipe = {
   source,
   site: clean(meta.site) || existing?.data.site || host,
   author: clean(meta.author) || existing?.data.author || '',
+  lang: normalizeLang(meta.lang) || existing?.data.lang || '',
   added: date,
   time: clean(meta.time) || existing?.data.time || '',
   yield: clean(meta.yield) || existing?.data.yield || '',
@@ -600,6 +765,7 @@ const ORDER = [
   'source',
   'site',
   'author',
+  'lang',
   'added',
   'time',
   'yield',

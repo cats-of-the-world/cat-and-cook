@@ -10,6 +10,12 @@
   const total = cards.length;
   let source = 'all';
 
+  const fold = (value) =>
+    String(value)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+
   const setSource = (value) => {
     source = value;
     for (const chip of chips) {
@@ -18,7 +24,7 @@
   };
 
   const apply = () => {
-    const query = search.value.trim().toLowerCase();
+    const query = fold(search.value.trim());
     const tag = tagSelect ? tagSelect.value : '';
     let shown = 0;
 

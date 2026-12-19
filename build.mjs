@@ -72,6 +72,7 @@ function loadRecipes() {
         description: String(data.description || '').trim(),
         site: String(data.site || '').trim(),
         author: String(data.author || '').trim(),
+        lang: normalizeLang(data.lang),
         image: String(data.image || '').trim(),
         added: String(data.added || '').trim(),
       });
@@ -101,6 +102,19 @@ function toLines(value) {
   return value
     .map((item) => String(item).replace(/\s+/g, ' ').trim())
     .filter(Boolean);
+}
+
+function foldText(value) {
+  return String(value)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function normalizeLang(value) {
+  const tag = String(value || '').trim().replace(/_/g, '-').toLowerCase();
+  if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(tag)) return '';
+  return tag.replace(/-([a-z]{2}|\d{3})(?=-|$)/g, (_, part) => `-${part.toUpperCase()}`);
 }
 
 function snippet(value, max) {
@@ -144,19 +158,18 @@ function badge(recipe) {
 }
 
 function searchText(recipe) {
-  return [
-    recipe.title,
-    recipe.description,
-    recipe.author,
-    recipe.site,
-    hostOf(recipe.url),
-    ...recipe.tags,
-    ...recipe.ingredients,
-    ...recipe.steps,
-  ]
-    .join(' ')
-    .replace(/\s+/g, ' ')
-    .toLowerCase();
+  return foldText(
+    [
+      recipe.title,
+      recipe.description,
+      recipe.author,
+      recipe.site,
+      hostOf(recipe.url),
+      ...recipe.tags,
+      ...recipe.ingredients,
+      ...recipe.steps,
+    ].join(' '),
+  ).replace(/\s+/g, ' ');
 }
 
 function tagStats(recipes) {
@@ -193,8 +206,9 @@ function card(recipe) {
     : '';
   const searchable = searchText(recipe);
   const tagsAttr = recipe.tags.map((tag) => tag.replaceAll('|', '/')).join('|');
+  const langAttr = recipe.lang ? ` lang="${escapeHtml(recipe.lang)}"` : '';
 
-  return `<article class="card" data-source="${escapeHtml(recipe.source)}" data-tags="${escapeHtml(tagsAttr)}" data-search="${escapeHtml(searchable)}">
+  return `<article class="card"${langAttr} data-source="${escapeHtml(recipe.source)}" data-tags="${escapeHtml(tagsAttr)}" data-search="${escapeHtml(searchable)}">
   ${media}
   <div class="card-body">
     <h2 class="card-title"><a href="${escapeHtml(href)}">${escapeHtml(recipe.title)}</a></h2>
@@ -331,6 +345,7 @@ function detailPage(recipe) {
   const site = recipe.site || hostOf(recipe.url);
   const videoId = recipe.source === 'youtube' ? youtubeId(recipe.url) : '';
   const image = imageSource(recipe, '../');
+  const langAttr = recipe.lang ? ` lang="${escapeHtml(recipe.lang)}"` : '';
 
   let hero = '';
   if (videoId) {
@@ -367,7 +382,7 @@ function detailPage(recipe) {
   const ingredients = recipe.ingredients.length
     ? `<section class="section ingredients">
     <h2>Ingredients</h2>
-    <ul>
+    <ul${langAttr}>
       ${recipe.ingredients
         .map(
           (item) =>
@@ -381,7 +396,7 @@ function detailPage(recipe) {
   const steps = recipe.steps.length
     ? `<section class="section steps">
     <h2>Method</h2>
-    <ol>
+    <ol${langAttr}>
       ${recipe.steps.map((step) => `<li>${escapeHtml(step)}</li>`).join('\n      ')}
     </ol>
   </section>`
@@ -395,7 +410,7 @@ function detailPage(recipe) {
   const description = recipe.description
     ? `<section class="section prose">
     <h2>About</h2>
-    <p>${escapeHtml(recipe.description)}</p>
+    <p${langAttr}>${escapeHtml(recipe.description)}</p>
   </section>`
     : '';
 
@@ -403,7 +418,7 @@ function detailPage(recipe) {
   const body = `${detailHeader()}
 <main class="wrap detail">
   <p class="kicker">${badge(recipe)}</p>
-  <h1>${escapeHtml(recipe.title)}</h1>
+  <h1${langAttr}>${escapeHtml(recipe.title)}</h1>
   ${byline ? `<p class="byline">${byline}</p>` : ''}
   ${tags ? `<ul class="tags detail-tags">${tags}</ul>` : ''}
   ${hero}
